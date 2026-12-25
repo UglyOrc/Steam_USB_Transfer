@@ -2,6 +2,16 @@
 
 Aplikasi Windows (Rust) untuk menyalin game Steam dari satu PC ke PC lain lewat kabel USB-C ke USB-C, tanpa mengunduh ulang dari internet.
 
+## Unduh
+
+Unduh [`steam-usbc.exe`](dist/release/steam-usbc.exe) (klik **Download raw file**), lalu salin ke kedua PC. Tidak perlu dipasang.
+
+Untuk memastikan file-nya utuh, jalankan `Get-FileHash steam-usbc.exe` di PowerShell. Hasil untuk versi 0.4.0:
+
+```
+047D4E90D9961908A955597272A7CA2A53D2255B2054F53205807057B645DD50
+```
+
 ## Syarat
 
 - Windows 11 di kedua PC.
@@ -72,5 +82,14 @@ Pasang Rust dari <https://rustup.rs> (dengan Visual Studio Build Tools), lalu:
 
 ```
 cargo test
+cargo build --release
+```
+
+Hasilnya ada di `target\release\steam-usbc.exe`.
+
+Sebelum membagikan exe hasil build sendiri, samarkan path pribadi. Tanpa ini, nama pengguna Windows ikut tertanam di dalam file. Di PowerShell:
+
+```
+$env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=~"
 cargo build --release
 ```
