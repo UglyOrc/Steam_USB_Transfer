@@ -1299,9 +1299,14 @@ pub mod tests {
             s.searching_since = std::time::Instant::now().checked_sub(Duration::from_secs(60));
         }
         let mut h = window(&node, Catalog::NoSteam, 900.0);
-        let before = REPAIRS.load(Relaxed);
-        click(&mut h, "Izinkan di firewall");
-        wait("firewall", || (REPAIRS.load(Relaxed) > before).then_some(()));
+        // Aturan firewall hanya dipasang aplikasi di Windows.
+        if cfg!(windows) {
+            let before = REPAIRS.load(Relaxed);
+            click(&mut h, "Izinkan di firewall");
+            wait("firewall", || (REPAIRS.load(Relaxed) > before).then_some(()));
+        } else {
+            assert!(h.query_by_label("Izinkan di firewall").is_none());
+        }
 
         click(&mut h, "Pengaturan");
         h.run_steps(20);
