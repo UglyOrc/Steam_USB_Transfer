@@ -15,7 +15,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup update stable --no-self-update
-      - run: cargo test --release --locked
+      - name: cargo test
+        shell: bash
+        run: cargo test --release --locked 2>&1 | tee test.log
+      # Log lengkap butuh login GitHub; anotasi bisa dibaca siapa saja.
+      - name: Tampilkan error tes
+        if: failure()
+        run: |
+          msg=$(grep -E -A4 '^error|panicked at|^test .*FAILED|^test result: FAILED' test.log | head -c 3500)
+          [ -n "$msg" ] || msg=$(tail -n 30 test.log)
+          msg=${msg//'%'/'%25'}
+          echo "::error title=cargo test::${msg//$'\n'/'%0A'}"
+        shell: bash
       - run: cargo build --release --locked
       - run: chmod +x linux/usb-gadget.sh
       - run: tar -czf steam-usbc-linux.tar.gz -C target/release steam-usbc -C ../../linux usb-gadget.sh
