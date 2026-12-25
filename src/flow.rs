@@ -11,15 +11,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::os::windows::fs::FileExt;
-use std::os::windows::io::AsRawSocket;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Networking::WinSock::{WSAPoll, POLLRDNORM, POLLWRNORM, WSAPOLLFD};
-
+use crate::lang::tr;
+use crate::os;
 use crate::transfer::{bad, Transfer};
 
 pub const CHUNK: u64 = 8 << 20;
@@ -116,17 +114,12 @@ impl<'a> Wire<'a> {
         Ok(Self { flow, sock })
     }
 
-    fn wait(&self, events: i16) -> io::Result<()> {
+    fn wait(&self, write: bool) -> io::Result<()> {
         self.flow.check()?;
-        let mut fd = WSAPOLLFD { fd: self.sock.as_raw_socket() as usize, events, revents: 0 };
-        // SAFETY: `fd` menunjuk satu entri yang hidup selama pemanggilan.
-        if unsafe { WSAPoll(&mut fd, 1, 200) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        os::poll(&self.sock, write, 200)
     }
 
-    fn retry(&self, events: i16, mut op: impl FnMut(&TcpStream) -> io::Result<usize>) -> io::Result<usize> {
+    fn retry(&self, write: bool, mut op: impl FnMut(&TcpStream) -> io::Result<usize>) -> io::Result<usize> {
         loop {
             self.flow.check()?;
             match op(&self.sock) {
@@ -134,7 +127,7 @@ impl<'a> Wire<'a> {
                     self.flow.touch();
                     return Ok(n);
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.wait(events)?,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.wait(write)?,
                 Err(e) => return Err(e),
             }
         }
@@ -143,13 +136,13 @@ impl<'a> Wire<'a> {
 
 impl Read for Wire<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.retry(POLLRDNORM, |mut s| s.read(buf))
+        self.retry(false, |mut s| s.read(buf))
     }
 }
 
 impl Write for Wire<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.retry(POLLWRNORM, |mut s| s.write(buf))
+        self.retry(true, |mut s| s.write(buf))
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -305,9 +298,9 @@ fn send_chunk(wire: &mut Wire, f: &File, file: u32, chunk: u32, len: u64, buf: &
 
 fn read_at(f: &File, mut buf: &mut [u8], mut at: u64) -> io::Result<()> {
     while !buf.is_empty() {
-        let n = f.seek_read(buf, at)?;
+        let n = os::read_at(f, buf, at)?;
         if n == 0 {
-            return Err(bad("File game berubah saat sedang dikirim. Kirim ulang."));
+            return Err(bad(tr("File game berubah saat sedang dikirim. Kirim ulang.", "A game file changed while it was being sent. Send it again.")));
         }
         buf = &mut buf[n..];
         at += n as u64;
@@ -406,7 +399,7 @@ fn recv_worker(
         }
         // Hanya blok yang diminta, dan masing-masing hanya sekali.
         if !pending.lock().unwrap().remove(&(file, chunk)) {
-            return Err(bad("PC pengirim mengirim data yang tidak diminta"));
+            return Err(bad(tr("PC pengirim mengirim data yang tidak diminta", "The sending PC sent data that was not requested")));
         }
         let f = handles.get(file, || sink.open(file))?;
         let hash = recv_chunk(&mut wire, &f, chunk, chunk_len(sink.size(file), chunk), &mut buf)?;
@@ -429,7 +422,7 @@ fn recv_chunk(wire: &mut Wire, f: &File, chunk: u32, len: u64, buf: &mut [u8]) -
         hash.update(&buf[..n]);
         let mut done = 0;
         while done < n {
-            done += f.seek_write(&buf[done..n], at + done as u64)?;
+            done += os::write_at(f, &buf[done..n], at + done as u64)?;
         }
         at += n as u64;
         left -= n as u64;
@@ -440,7 +433,7 @@ fn recv_chunk(wire: &mut Wire, f: &File, chunk: u32, len: u64, buf: &mut [u8]) -
     let hash = hash.finalize();
     if hash != blake3::Hash::from_bytes(sent) {
         // Blok ini tidak dicatat, jadi dikirim ulang setelah tersambung lagi.
-        return Err(io::Error::new(io::ErrorKind::ConnectionReset, "Data rusak saat transfer"));
+        return Err(io::Error::new(io::ErrorKind::ConnectionReset, tr("Data rusak saat transfer", "Data was corrupted during the transfer")));
     }
     Ok(hash)
 }

@@ -3,17 +3,9 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_TIMEOUT};
-use windows_sys::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE,
-};
-use winreg::{enums::HKEY_CURRENT_USER, RegKey};
-
-const KEY: &str = r"Software\Valve\Steam";
+use crate::lang::tr;
+pub use crate::os::{game_running, restart_steam as restart, steam_dir};
 
 #[derive(Clone, Debug)]
 pub struct Game {
@@ -26,6 +18,8 @@ pub struct Game {
     pub ready: bool,
     /// SteamID64 akun yang memasang game (LastOwner).
     pub owner: Option<u64>,
+    /// Nomor versi game menurut Steam.
+    pub build: u64,
 }
 
 impl Game {
@@ -42,94 +36,33 @@ pub fn manifest_path(library: &Path, appid: u32) -> PathBuf {
     library.join("steamapps").join(format!("appmanifest_{appid}.acf"))
 }
 
-pub fn steam_dir() -> Option<PathBuf> {
-    let path: String = RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey(KEY)
-        .ok()?
-        .get_value("SteamPath")
-        .ok()?;
-    let path = PathBuf::from(path.replace('/', "\\"));
-    path.is_dir().then_some(path)
-}
-
-fn registry_number(key: &str, name: &str) -> u32 {
-    RegKey::predef(HKEY_CURRENT_USER).open_subkey(key).and_then(|k| k.get_value(name)).unwrap_or(0)
-}
-
-/// Proses Steam yang sedang berjalan. Hanya dipantau, tidak pernah dimatikan paksa.
-struct Client(HANDLE);
-
-impl Client {
-    fn running() -> Option<Self> {
-        let pid = registry_number(&format!(r"{KEY}\ActiveProcess"), "pid");
-        if pid == 0 {
-            return None;
-        }
-        // SAFETY: handle diperiksa, dan ditutup oleh Drop.
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) };
-        if handle.is_null() {
-            return None;
-        }
-        let client = Client(handle);
-        // Nomor proses dipakai ulang oleh Windows, jadi pastikan ini memang Steam.
-        let is_steam = client.image().is_some_and(|p| p.to_lowercase().ends_with(r"\steam.exe"));
-        (is_steam && !client.exited(Duration::ZERO)).then_some(client)
-    }
-
-    fn image(&self) -> Option<String> {
-        let mut buf = [0u16; 1024];
-        let mut len = buf.len() as u32;
-        // SAFETY: `len` berisi ukuran buffer.
-        let ok = unsafe { QueryFullProcessImageNameW(self.0, 0, buf.as_mut_ptr(), &mut len) };
-        (ok != 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
-    }
-
-    fn exited(&self, timeout: Duration) -> bool {
-        // SAFETY: handle masih terbuka dan punya hak SYNCHRONIZE.
-        unsafe { WaitForSingleObject(self.0, timeout.as_millis() as u32) != WAIT_TIMEOUT }
-    }
-}
-
-impl Drop for Client {
-    fn drop(&mut self) {
-        // SAFETY: handle milik struct ini dan hanya ditutup sekali.
-        unsafe { CloseHandle(self.0) };
-    }
-}
-
-/// SteamID64 dari nomor akun di registry (akun perorangan, Steam publik).
-fn steam_id(account: u32) -> Option<u64> {
-    (account != 0).then_some(0x0110_0001_0000_0000 | account as u64)
-}
-
 /// Akun yang sedang login di PC ini, menurut catatan yang ditulis Steam sendiri.
 /// Hanya dibaca: proses Steam tidak disentuh, sesuai Steam Subscriber Agreement
 /// bagian 4 yang melarang software lain mencampuri jalannya Steam.
 pub fn account() -> io::Result<u64> {
-    Client::running()
-        .and_then(|_| steam_id(registry_number(&format!(r"{KEY}\ActiveProcess"), "ActiveUser")))
-        .ok_or_else(|| io::Error::other("Steam belum terbuka atau belum login di PC ini. Buka Steam, login, lalu coba lagi."))
+    crate::os::account_id().ok_or_else(|| {
+        io::Error::other(tr(
+            "Steam belum terbuka atau belum login di PC ini. Buka Steam, login, lalu coba lagi.",
+            "Steam is not open or not signed in on this PC. Open Steam, sign in, then try again.",
+        ))
+    })
 }
 
-/// Ada game Steam yang sedang dimainkan di PC ini.
-pub fn game_running() -> bool {
-    registry_number(KEY, "RunningAppID") != 0 && Client::running().is_some()
-}
-
-/// Tutup Steam dengan opsi resminya (`-shutdown`), lalu buka lagi.
-pub fn restart() -> Result<(), String> {
-    let exe = steam_dir()
-        .map(|d| d.join("steam.exe"))
-        .ok_or("Steam tidak ditemukan di PC ini. Buka Steam secara manual.")?;
-    let failed = |e: io::Error| format!("Steam gagal dimulai ulang: {e}. Buka Steam secara manual.");
-    if let Some(client) = Client::running() {
-        Command::new(&exe).arg("-shutdown").spawn().map_err(failed)?;
-        if !client.exited(Duration::from_secs(60)) {
-            return Err("Steam belum mau ditutup. Tutup Steam lewat menu Steam > Exit, lalu buka lagi.".into());
+/// Akun bertanda `MostRecent` di `loginusers.vdf`.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn most_recent_user(vdf: &str) -> Option<u64> {
+    let (mut current, mut users) = (None, Vec::new());
+    let mut tokens = tokens(vdf).into_iter().peekable();
+    while let Some(token) = tokens.next() {
+        if tokens.peek().is_some_and(|t| t == "\0{") {
+            current = token.parse::<u64>().ok();
+            users.extend(current);
+        } else if token.eq_ignore_ascii_case("MostRecent") && tokens.peek().is_some_and(|t| t == "1") {
+            return current;
         }
     }
-    Command::new(&exe).spawn().map_err(failed)?;
-    Ok(())
+    // Tanpa tanda itu, hanya aman kalau akunnya cuma satu.
+    (users.len() == 1).then(|| users[0])
 }
 
 /// Token string berkutip dari format VDF/ACF milik Valve.
@@ -205,7 +138,17 @@ pub fn parse_manifest(acf: &str, library: &Path) -> Option<Game> {
         library: library.to_path_buf(),
         ready: get("StateFlags").as_deref() == Some("4"),
         owner: get("LastOwner").and_then(|s| s.parse().ok()),
+        build: get("buildid").and_then(|s| s.parse().ok()).unwrap_or(0),
     })
+}
+
+/// Folder isi Workshop satu game.
+pub fn workshop_dir(library: &Path, appid: u32) -> PathBuf {
+    library.join("steamapps").join("workshop").join("content").join(appid.to_string())
+}
+
+pub fn workshop_manifest_path(library: &Path, appid: u32) -> PathBuf {
+    library.join("steamapps").join("workshop").join(format!("appworkshop_{appid}.acf"))
 }
 
 pub fn libraries() -> Vec<PathBuf> {
@@ -266,7 +209,7 @@ mod tests {
     fn parses_manifest() {
         let g = parse_manifest(ACF, Path::new("D:\\Lib")).unwrap();
         assert_eq!((g.appid, g.name.as_str(), g.size, g.ready), (620, "Portal \"2\"", 1234, true));
-        assert_eq!(g.path(), PathBuf::from("D:\\Lib\\steamapps\\common\\Portal 2"));
+        assert_eq!(g.path(), Path::new("D:\\Lib").join("steamapps").join("common").join("Portal 2"));
         assert_eq!(g.owner, Some(76561197960265729));
         let updating = ACF.replace("\"4\"", "\"1026\"");
         assert!(!parse_manifest(&updating, Path::new("D:\\")).unwrap().ready);
@@ -274,9 +217,12 @@ mod tests {
     }
 
     #[test]
-    fn account_number_becomes_steam_id() {
-        assert_eq!(steam_id(1), Some(76561197960265729));
-        assert_eq!(steam_id(0), None);
+    fn finds_the_most_recent_user() {
+        let vdf = r#""users" { "76561197960265729" { "MostRecent" "0" } "76561197960265730" { "mostrecent" "1" } }"#;
+        assert_eq!(most_recent_user(vdf), Some(76561197960265730));
+        assert_eq!(most_recent_user(r#""users" {}"#), None);
+        assert_eq!(most_recent_user(r#""users" { "7" { "AccountName" "a" } }"#), Some(7));
+        assert_eq!(most_recent_user(r#""users" { "7" {} "8" {} }"#), None);
     }
 
     #[test]

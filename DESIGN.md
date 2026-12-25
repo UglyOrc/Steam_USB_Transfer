@@ -9,7 +9,7 @@ Dial: ENERGY 1 / RHYTHM 1 / MOTION 1
 | Keputusan | Alasan |
 |---|---|
 | Tema mengikuti Windows (terang dan gelap) | Alat ini dibuka sebentar di antara aplikasi lain, jadi mengikuti pilihan pengguna. |
-| Aksen tembaga | Warna penghantar di dalam kabel. Dipakai hanya untuk garis koneksi, progres, dan satu tombol utama saat ada keputusan (Terima, Mulai ulang Steam). |
+| Aksen tembaga | Warna penghantar di dalam kabel. Dipakai hanya untuk garis koneksi, progres, dan satu tombol utama saat ada keputusan (Terima, Kirim beberapa game, Mulai ulang Steam). |
 | Netral hangat | Serasi dengan tembaga tanpa menambah warna inti lain. |
 | Merah hanya untuk teks kesalahan | Selalu disertai kalimat, tidak pernah warna saja. |
 | Segoe UI | Huruf bawaan Windows, sehingga aplikasi terasa seperti bagian dari sistem. |

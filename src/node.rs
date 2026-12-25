@@ -1,8 +1,8 @@
 //! Layanan latar belakang: memantau adapter, menemukan PC lain di link USB-C,
 //! dan menerima koneksi. Semua socket terikat ke alamat adapter terpilih saja.
 
-use std::collections::HashMap;
-use std::io;
+use std::collections::{HashMap, HashSet};
+use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
@@ -14,9 +14,10 @@ use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::adapter::{self, Adapter};
-use crate::setup;
+use crate::lang::tr;
+use crate::os;
 use crate::steam::{self, Game};
-use crate::transfer::{self, Doors, Request, Transfer, Verify};
+use crate::transfer::{self, Batch, BatchGame, Decision, Doors, Request, State, Transfer, Verify};
 
 const DISCOVERY_PORT: u16 = 47810;
 const GROUP_V4: Ipv4Addr = Ipv4Addr::new(239, 255, 77, 77);
@@ -24,7 +25,7 @@ const GROUP_V6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0x5553, 0x4243);
 const PEER_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONNECTIONS: usize = 64;
 /// Naik setiap kali protokol berubah, supaya versi berbeda tidak saling terlihat.
-const APP: &str = "steam-usbc/3";
+const APP: &str = "steam-usbc/5";
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -34,21 +35,24 @@ pub struct Config {
     pub adapter: Option<String>,
     /// Mulai ulang Steam sendiri setelah menerima game.
     pub restart_steam: bool,
+    /// Antarmuka berbahasa Inggris, bukan Indonesia.
+    pub english: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into()),
+            name: os::computer_name().unwrap_or_else(|| "PC".into()),
             adapter: None,
             restart_steam: true,
+            english: os::system_is_english(),
         }
     }
 }
 
 impl Config {
     fn path() -> Option<PathBuf> {
-        Some(PathBuf::from(std::env::var_os("APPDATA")?).join("SteamUSBC").join("config.json"))
+        Some(os::config_dir()?.join("SteamUSBC").join("config.json"))
     }
 
     pub fn load() -> Self {
@@ -59,7 +63,7 @@ impl Config {
     }
 
     pub fn save(&self) -> io::Result<()> {
-        let path = Self::path().ok_or_else(|| io::Error::other("APPDATA tidak ada"))?;
+        let path = Self::path().ok_or_else(|| io::Error::other(tr("Folder pengaturan tidak ditemukan", "No settings folder found")))?;
         std::fs::create_dir_all(path.parent().unwrap())?;
         std::fs::write(path, serde_json::to_vec_pretty(self)?)
     }
@@ -98,6 +102,30 @@ pub struct Shared {
     pub legacy: bool,
     /// Sejak kapan link aktif tanpa ada PC lain yang terlihat.
     pub searching_since: Option<Instant>,
+    /// Apa yang sudah ada di PC lain, kalau akunnya sama.
+    pub peer_info: Option<PeerInfo>,
+    /// Kecepatan terukur ke PC lain, byte per detik.
+    pub speed: Option<f64>,
+    pub testing_cable: bool,
+    pub cable_error: Option<String>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct PeerInfo {
+    pub installed: Vec<u32>,
+    /// Ruang kosong terbesar di antara library Steam di sana.
+    pub free: u64,
+}
+
+/// Library Steam dan game yang terpasang di PC ini.
+pub type Inventory = dyn Fn() -> (Vec<PathBuf>, Vec<Game>) + Send + Sync;
+
+/// Pilihan pengguna untuk satu kiriman berisi beberapa game.
+struct Accepted {
+    /// None berarti ditolak.
+    library: Option<PathBuf>,
+    remaining: HashSet<u32>,
+    touched: Instant,
 }
 
 pub struct Node {
@@ -110,6 +138,9 @@ pub struct Node {
     doors: Doors,
     /// Tawaran yang sedang berjalan, supaya sambungan ulang memakai transfer yang sama.
     sessions: Mutex<HashMap<String, Arc<Transfer>>>,
+    inventory: Box<Inventory>,
+    batches: Mutex<HashMap<String, Accepted>>,
+    asking_info: AtomicBool,
 }
 
 struct Endpoint {
@@ -124,10 +155,10 @@ impl Drop for Endpoint {
 
 impl Node {
     pub fn new(config: Config) -> Arc<Self> {
-        Self::build(config, Box::new(steam::account))
+        Self::build(config, Box::new(steam::account), Box::new(|| (steam::libraries(), steam::games())))
     }
 
-    fn build(config: Config, verify: Box<Verify>) -> Arc<Self> {
+    fn build(config: Config, verify: Box<Verify>, inventory: Box<Inventory>) -> Arc<Self> {
         use std::hash::{BuildHasher, Hasher};
         // RandomState diisi benih acak dari OS; cukup untuk ID per sesi.
         let id = std::collections::hash_map::RandomState::new().build_hasher().finish();
@@ -140,6 +171,9 @@ impl Node {
             verify,
             doors: Doors::default(),
             sessions: Mutex::default(),
+            inventory,
+            batches: Mutex::default(),
+            asking_info: AtomicBool::new(false),
         })
     }
 
@@ -154,7 +188,12 @@ impl Node {
 
     fn monitor(self: Arc<Self>) {
         let mut endpoints: HashMap<SocketAddr, Endpoint> = HashMap::new();
+        let mut turn = 0u64;
         loop {
+            turn += 1;
+            if turn % 5 == 1 {
+                self.ask_info();
+            }
             let adapters = adapter::list();
             let chosen = self.config.lock().unwrap().adapter.clone();
             let active = match &chosen {
@@ -175,7 +214,7 @@ impl Node {
                 }
             }
 
-            let legacy = setup::has_legacy_settings(&adapters);
+            let legacy = os::has_legacy_settings(&adapters);
             {
                 let mut s = self.shared();
                 s.adapters = adapters;
@@ -187,6 +226,9 @@ impl Node {
                 s.peers.retain(|_, p| !p.addrs.is_empty());
                 let searching = s.peers.is_empty() && s.active.as_ref().is_some_and(|a| a.up);
                 s.searching_since = searching.then(|| s.searching_since.unwrap_or_else(Instant::now));
+                if s.peers.is_empty() {
+                    (s.peer_info, s.speed, s.cable_error) = (None, None, None);
+                }
             }
             thread::sleep(Duration::from_secs(1));
         }
@@ -258,13 +300,18 @@ impl Node {
         stream.set_nonblocking(false)?;
         transfer::tune(&stream)?;
         let offer = match transfer::recv_request(&mut stream)? {
-            Request::Offer(offer) => offer,
+            Request::Offer(offer) => *offer,
             Request::Data { token } => {
                 if let Some(door) = self.doors.lock().unwrap().get(&token) {
                     let _ = door.send(stream);
                 }
                 return Ok(());
             }
+            Request::Info { account } => {
+                let info = (self.verify)().ok().filter(|mine| *mine == account).map(|_| self.my_info());
+                return transfer::send_msg(&mut stream, &info);
+            }
+            Request::Speed => return count_bytes(stream),
         };
         let session = offer.session.clone();
         let t = {
@@ -273,46 +320,210 @@ impl Node {
             let known = sessions.get(&session).filter(|t| t.title == offer.title).cloned();
             known.unwrap_or_else(|| {
                 let t = Transfer::new(offer.title.clone(), offer.from.clone(), true);
+                let transfer::GameInfo { appid, manifest, .. } = &offer.game;
+                t.appid.store(*appid as u64, Relaxed);
+                let has_exe = offer.entries.iter().any(|e| !e.workshop && e.path.to_ascii_lowercase().ends_with(".exe"));
+                t.windows_build.store(has_exe, Relaxed);
+                let build = steam::parse_manifest(manifest, std::path::Path::new("")).map_or(0, |g| g.build);
+                t.build.store(build, Relaxed);
+                *t.batch.lock().unwrap() = offer.batch.clone();
+                if let Some(d) = self.batch_decision(offer.batch.as_ref(), *appid) {
+                    t.decide(d);
+                }
                 self.shared().transfers.push(t.clone());
                 sessions.insert(session, t.clone());
                 t
             })
         };
+        let batch = offer.batch.as_ref().map(|b| b.id.clone());
         transfer::receive(&t, stream, &*self.verify, offer, &self.doors);
+        // Batas tunggu game berikutnya dihitung sejak game ini berhenti, bukan sejak mulai.
+        if let Some(id) = batch {
+            if let Some(accepted) = self.batches.lock().unwrap().get_mut(&id) {
+                accepted.touched = Instant::now();
+            }
+        }
         Ok(())
     }
 
     pub fn send(self: &Arc<Self>, peer: &Peer, game: Game) {
-        let t = Transfer::new(game.name.clone(), peer.name.clone(), false);
-        self.shared().transfers.push(t.clone());
+        self.send_many(peer, vec![game]);
+    }
+
+    /// Kirim bergantian. Lebih dari satu game cukup disetujui sekali di sana.
+    pub fn send_many(self: &Arc<Self>, peer: &Peer, games: Vec<Game>) {
+        let batch = (games.len() > 1).then(|| Batch {
+            id: format!("{}-{:?}", self.id, Instant::now()),
+            games: games.iter().map(|g| BatchGame { appid: g.appid, name: g.name.clone(), size: g.size }).collect(),
+        });
+        let queue: Vec<_> = games
+            .into_iter()
+            .map(|game| {
+                let t = Transfer::new(game.name.clone(), peer.name.clone(), false);
+                t.appid.store(game.appid as u64, Relaxed);
+                t.set_state(State::Queued);
+                self.shared().transfers.push(t.clone());
+                (t, game)
+            })
+            .collect();
         let from = self.config.lock().unwrap().name.clone();
         let (node, peer) = (self.clone(), peer.id.clone());
         thread::spawn(move || {
             let find = || node.shared().peers.get(&peer).and_then(Peer::addr);
-            t.finish(transfer::send(&t, &find, from, &*node.verify, &game));
+            let mut declined = false;
+            for (t, game) in queue {
+                if declined || t.check_cancel().is_err() {
+                    let reason = if declined {
+                        tr("Tidak dikirim karena ditolak di PC penerima", "Not sent because the receiving PC declined")
+                    } else {
+                        tr("Dibatalkan", "Cancelled")
+                    };
+                    t.set_state(State::Failed(reason.into()));
+                    continue;
+                }
+                t.set_state(State::Preparing);
+                t.finish(transfer::send(&t, &find, from.clone(), &*node.verify, &game, batch.as_ref()));
+                declined = t.declined.load(Relaxed);
+            }
         });
     }
+
+    /// Keputusan pengguna atas satu tawaran, diingat untuk sisa kirimannya.
+    pub fn decide(&self, t: &Transfer, decision: Decision) {
+        if let Some(batch) = t.batch.lock().unwrap().clone() {
+            let library = match &decision {
+                Decision::Accept(library) => Some(library.clone()),
+                Decision::Reject => None,
+            };
+            let remaining = batch.games.iter().map(|g| g.appid).collect();
+            self.batches.lock().unwrap().insert(batch.id, Accepted { library, remaining, touched: Instant::now() });
+        }
+        let remembered = self.batch_decision(t.batch.lock().unwrap().as_ref(), t.appid.load(Relaxed) as u32);
+        t.decide(remembered.unwrap_or(decision));
+    }
+
+    /// Jawaban otomatis untuk game yang termasuk kiriman yang sudah diputuskan.
+    fn batch_decision(&self, batch: Option<&Batch>, appid: u32) -> Option<Decision> {
+        let mut batches = self.batches.lock().unwrap();
+        let accepted = batches.get_mut(&batch?.id)?;
+        // Setiap game hanya disetujui otomatis satu kali.
+        if !accepted.remaining.remove(&appid) {
+            return None;
+        }
+        accepted.touched = Instant::now();
+        let Some(library) = &accepted.library else { return Some(Decision::Reject) };
+        // Game yang sudah terpasang diperbarui di tempatnya.
+        let installed = (self.inventory)().1.into_iter().find(|g| g.appid == appid);
+        Some(Decision::Accept(installed.map_or_else(|| library.clone(), |g| g.library)))
+    }
+
+    /// Masih ada game dalam kiriman yang akan datang. Kalau pengirim berhenti,
+    /// ditunggu paling lama setengah menit.
+    pub fn batch_pending(&self) -> bool {
+        self.batches.lock().unwrap().values().any(|a| {
+            a.library.is_some() && !a.remaining.is_empty() && a.touched.elapsed() < Duration::from_secs(30)
+        })
+    }
+
+    fn my_info(&self) -> PeerInfo {
+        let (libraries, games) = (self.inventory)();
+        PeerInfo {
+            installed: games.iter().map(|g| g.appid).collect(),
+            free: libraries.iter().filter_map(|l| os::free_space(l)).max().unwrap_or(0),
+        }
+    }
+
+    /// Tanyakan ke PC lain game apa yang sudah ada di sana.
+    pub fn ask_info(self: &Arc<Self>) {
+        let Some(addr) = self.shared().peers.values().next().and_then(Peer::addr) else { return };
+        if self.asking_info.swap(true, Relaxed) {
+            return;
+        }
+        let node = self.clone();
+        thread::spawn(move || {
+            let info = (node.verify)().and_then(|account| {
+                let mut s = transfer::connect(addr)?;
+                transfer::send_msg(&mut s, &Request::Info { account })?;
+                transfer::recv_msg::<Option<PeerInfo>>(&mut s)
+            });
+            node.shared().peer_info = info.ok().flatten();
+            node.asking_info.store(false, Relaxed);
+        });
+    }
+
+    /// Kirim data kosong sebentar lewat beberapa jalur, lalu catat kecepatannya.
+    pub fn test_cable(self: &Arc<Self>, peer: &Peer) {
+        let Some(addr) = peer.addr() else { return };
+        {
+            let mut s = self.shared();
+            if s.testing_cable {
+                return;
+            }
+            (s.testing_cable, s.cable_error) = (true, None);
+        }
+        let node = self.clone();
+        thread::spawn(move || {
+            let started = Instant::now();
+            let lanes: Vec<_> = (0..4).map(|_| thread::spawn(move || push_bytes(addr))).collect();
+            let total: io::Result<u64> =
+                lanes.into_iter().map(|l| l.join().unwrap_or(Ok(0))).sum();
+            let secs = started.elapsed().as_secs_f64().max(0.001);
+            let mut s = node.shared();
+            s.testing_cable = false;
+            match total {
+                Ok(total) => s.speed = Some(total as f64 / secs),
+                Err(e) => s.cable_error = Some(e.to_string()),
+            }
+        });
+    }
+}
+
+const SPEED_TEST: Duration = Duration::from_secs(3);
+
+fn push_bytes(addr: SocketAddr) -> io::Result<u64> {
+    let mut s = transfer::connect(addr)?;
+    transfer::send_msg(&mut s, &Request::Speed)?;
+    let block = vec![0u8; 1 << 20];
+    let started = Instant::now();
+    while started.elapsed() < SPEED_TEST {
+        s.write_all(&block)?;
+    }
+    s.shutdown(std::net::Shutdown::Write)?;
+    // Yang dihitung adalah byte yang benar-benar sampai.
+    transfer::recv_msg(&mut s)
+}
+
+fn count_bytes(mut s: TcpStream) -> io::Result<()> {
+    let mut block = vec![0u8; 1 << 20];
+    let (mut total, started) = (0u64, Instant::now());
+    while started.elapsed() < SPEED_TEST * 3 {
+        match s.read(&mut block)? {
+            0 => break,
+            n => total += n as u64,
+        }
+    }
+    transfer::send_msg(&mut s, &total)
 }
 
 fn discovery_socket(addr: SocketAddr) -> io::Result<(UdpSocket, SocketAddr)> {
     let sock = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_reuse_address(true)?;
-    let mut bind = addr;
-    bind.set_port(DISCOVERY_PORT);
-    sock.bind(&bind.into())?;
     let group = match addr {
+        SocketAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(GROUP_V4, DISCOVERY_PORT)),
+        SocketAddr::V6(a) => SocketAddr::V6(SocketAddrV6::new(GROUP_V6, DISCOVERY_PORT, 0, a.scope_id())),
+    };
+    sock.bind(&os::discovery_bind(addr, group).into())?;
+    match addr {
         SocketAddr::V4(a) => {
             sock.join_multicast_v4(&GROUP_V4, a.ip())?;
             sock.set_multicast_if_v4(a.ip())?;
             sock.set_multicast_ttl_v4(1)?;
-            SocketAddr::V4(SocketAddrV4::new(GROUP_V4, DISCOVERY_PORT))
         }
         SocketAddr::V6(a) => {
             sock.join_multicast_v6(&GROUP_V6, a.scope_id())?;
             sock.set_multicast_if_v6(a.scope_id())?;
-            SocketAddr::V6(SocketAddrV6::new(GROUP_V6, DISCOVERY_PORT, 0, a.scope_id()))
         }
-    };
+    }
     sock.set_read_timeout(Some(Duration::from_millis(250)))?;
     Ok((sock.into(), group))
 }
@@ -366,7 +577,15 @@ pub(crate) mod tests {
             let dir = std::env::temp_dir().join(format!("steam-usbc-test-{}-{tag}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
-            let node = |n: &str, v: Box<Verify>| Node::build(Config { name: n.into(), ..Config::default() }, v);
+            let node = |n: &str, v: Box<Verify>| {
+                let library = dir.join(format!("lib{n}"));
+                let inventory: Box<Inventory> = Box::new(move || {
+                    let manifest = fs::read_to_string(library.join("steamapps/appmanifest_42.acf")).ok();
+                    let game = manifest.and_then(|t| steam::parse_manifest(&t, &library));
+                    (vec![library.clone()], game.into_iter().collect())
+                });
+                Node::build(Config { name: n.into(), ..Config::default() }, v, inventory)
+            };
             let (a, b) = (node("A", Box::new(a)), node("B", Box::new(b)));
             let lo = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
             let ep = vec![a.open_endpoint(lo).unwrap(), b.open_endpoint(lo).unwrap()];
@@ -442,8 +661,112 @@ pub(crate) mod tests {
         let text = fs::read_to_string(lib.join("steamapps/appmanifest_42.acf")).unwrap();
         assert!(steam::parse_manifest(&text, &lib).unwrap().ready);
 
+        // Sudah terpasang dan sama persis: tidak ada yang dikirim.
+        let (a, b) = p.run(game.clone(), |t| t.decide(Decision::Accept(lib.clone())));
+        assert_eq!((bytes_of(&a), bytes_of(&b)), (0, 0));
+
+        // Sedang diunduh Steam di penerima: ditolak, tidak disentuh.
+        let manifest = lib.join("steamapps/appmanifest_42.acf");
+        let text = fs::read_to_string(&manifest).unwrap().replace("\"4\"", "\"1026\"");
+        fs::write(&manifest, text).unwrap();
         let (a, _) = p.run(game, |t| t.decide(Decision::Accept(lib.clone())));
-        assert!(matches!(a, State::Failed(m) if m.contains("sudah ada")));
+        assert!(matches!(a, State::Failed(m) if m.contains("belum terpasang penuh")));
+    }
+
+    #[test]
+    fn update_sends_only_changes_and_keeps_user_files() {
+        let p = Pair::new("perbarui");
+        let game = fake_library(&p.dir.join("libA"));
+        let chunk = flow::CHUNK as usize;
+        let mut data = pattern(3 * chunk);
+        write(&game.path().join("besar.bin"), &data);
+        let lib = p.dir.join("libB");
+        p.run(game.clone(), |t| t.decide(Decision::Accept(lib.clone())));
+        let dest = lib.join("steamapps/common/Tes Game");
+        write(&dest.join("data/mod-saya.cfg"), b"milik pengguna");
+
+        data[chunk + 5] ^= 1;
+        write(&game.path().join("besar.bin"), &data);
+        let (a, b) = p.run(game, |t| t.decide(Decision::Accept(lib.clone())));
+        assert_eq!((bytes_of(&a), bytes_of(&b)), (flow::CHUNK, flow::CHUNK), "hanya satu blok yang berubah");
+        assert!(fs::read(dest.join("besar.bin")).unwrap() == data);
+        assert_eq!(fs::read(dest.join("data/mod-saya.cfg")).unwrap(), b"milik pengguna");
+        assert_eq!(fs::read(dest.join("game.exe")).unwrap(), b"exe");
+        assert!(!lib.join("steamapps/common/Tes Game.usbc-old").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copies_links_and_executables() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let p = Pair::new("tautan");
+        let game = fake_library(&p.dir.join("libA"));
+        write(&game.path().join("lib/so.1"), b"pustaka");
+        symlink("so.1", game.path().join("lib/so")).unwrap();
+        symlink("/etc/hostname", game.path().join("keluar")).unwrap();
+        write(&game.path().join("jalan.sh"), b"#!/bin/sh\n");
+        fs::set_permissions(game.path().join("jalan.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        let lib = p.dir.join("libB");
+        // Kedua kali menguji pembaruan di atas salinan pertama.
+        for _ in 0..2 {
+            let (a, b) = p.run(game.clone(), |t| t.decide(Decision::Accept(lib.clone())));
+            assert!(matches!((a, b), (State::Done { .. }, State::Done { .. })));
+        }
+        let dest = lib.join("steamapps/common/Tes Game");
+        assert_eq!(fs::read_link(dest.join("lib/so")).unwrap(), Path::new("so.1"));
+        assert!(fs::symlink_metadata(dest.join("keluar")).is_err());
+        assert_ne!(fs::metadata(dest.join("jalan.sh")).unwrap().permissions().mode() & 0o111, 0);
+    }
+
+    #[test]
+    fn copies_workshop_content() {
+        let p = Pair::new("workshop");
+        let game = fake_library(&p.dir.join("libA"));
+        write(&steam::workshop_dir(&game.library, 42).join("123/mod.pak"), b"isi mod");
+        write(&steam::workshop_manifest_path(&game.library, 42), b"\"AppWorkshop\" {}");
+        let lib = p.dir.join("libB");
+        let (a, _) = p.run(game, |t| t.decide(Decision::Accept(lib.clone())));
+        assert_eq!(bytes_of(&a), 300_010);
+        assert_eq!(fs::read(steam::workshop_dir(&lib, 42).join("123/mod.pak")).unwrap(), b"isi mod");
+        assert!(steam::workshop_manifest_path(&lib, 42).is_file());
+    }
+
+    #[test]
+    fn several_games_need_only_one_approval() {
+        let p = Pair::new("banyak");
+        let first = fake_library(&p.dir.join("libA"));
+        let acf = "\"AppState\" { \"appid\" \"43\" \"name\" \"Dua\" \"StateFlags\" \"4\" \"LastOwner\" \"76561197960265729\" \"installdir\" \"Dua\" }";
+        write(&first.library.join("steamapps/appmanifest_43.acf"), acf.as_bytes());
+        write(&first.library.join("steamapps/common/Dua/dua.bin"), b"dua");
+        let second = steam::parse_manifest(acf, &first.library).unwrap();
+        let lib = p.dir.join("libB");
+
+        p.a.send_many(&p.peer(), vec![first, second]);
+        let t = wait("tawaran", || p.b.shared().transfers.first().cloned());
+        wait("menunggu", || t.needs_decision().then_some(()));
+        p.b.decide(&t, Decision::Accept(lib.clone()));
+        wait("keduanya selesai", || {
+            let s = p.b.shared();
+            (s.transfers.len() == 2 && s.transfers.iter().all(|t| !t.is_active())).then_some(())
+        });
+        assert!(p.b.shared().transfers.iter().all(|t| matches!(t.state(), State::Done { .. })));
+        assert!(lib.join("steamapps/common/Dua/dua.bin").is_file());
+        assert!(!p.b.batch_pending());
+    }
+
+    #[test]
+    fn peer_info_and_cable_test() {
+        let p = Pair::new("info");
+        let peer = p.peer();
+        fake_library(&p.dir.join("libB"));
+        p.a.ask_info();
+        let info = wait("info", || p.a.shared().peer_info.clone());
+        assert_eq!(info.installed, [42]);
+        assert!(info.free > 0);
+
+        p.a.test_cable(&peer);
+        let speed = wait("tes kabel", || p.a.shared().speed);
+        assert!(speed > 1e6, "{speed}");
     }
 
     /// Baris jurnal untuk satu blok dari `source`.
@@ -539,7 +862,7 @@ pub(crate) mod tests {
         let t = Transfer::new("Tes".into(), "B".into(), false);
         let sender = {
             let (t, game) = (t.clone(), game.clone());
-            thread::spawn(move || t.finish(transfer::send(&t, &|| Some(addr), "A".into(), &|| Ok(ME), &game)))
+            thread::spawn(move || t.finish(transfer::send(&t, &|| Some(addr), "A".into(), &|| Ok(ME), &game, None)))
         };
         let tb = wait("tawaran", || p.b.shared().transfers.first().cloned());
         wait("menunggu", || tb.needs_decision().then_some(()));

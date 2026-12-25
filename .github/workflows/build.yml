@@ -1,0 +1,25 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    # Ubuntu 22.04: glibc yang lebih lama, supaya hasilnya jalan di SteamOS.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - run: chmod +x linux/usb-gadget.sh
+      - run: tar -czf steam-usbc-linux.tar.gz -C target/release steam-usbc -C ../../linux usb-gadget.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: steam-usbc-linux
+          path: steam-usbc-linux.tar.gz

@@ -77,16 +77,16 @@ pub fn apply(ctx: &egui::Context) {
     }
 }
 
-/// Segoe UI dari Windows, dengan huruf bawaan egui sebagai cadangan.
+/// Huruf sistem, dengan huruf bawaan egui sebagai cadangan.
 fn fonts() -> FontDefinitions {
     let mut defs = FontDefinitions::default();
     let fallback = defs.families[&FontFamily::Proportional].clone();
-    let dir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()) + r"\Fonts\";
-    for (family, file) in [(FontFamily::Proportional, "segoeui.ttf"), (semibold(), "seguisb.ttf")] {
+    let (regular, bold) = crate::os::font_files().unzip();
+    for (family, file) in [(FontFamily::Proportional, regular), (semibold(), bold)] {
         let mut names = fallback.clone();
-        if let Ok(data) = std::fs::read(dir.clone() + file) {
-            defs.font_data.insert(file.into(), Arc::new(FontData::from_owned(data)));
-            names.insert(0, file.into());
+        if let Some((file, data)) = file.and_then(|f| Some((f.clone(), std::fs::read(f).ok()?))) {
+            defs.font_data.insert(file.clone(), Arc::new(FontData::from_owned(data)));
+            names.insert(0, file);
         }
         defs.families.insert(family, names);
     }

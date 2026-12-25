@@ -6,11 +6,10 @@
 //! hash BLAKE3-nya di jurnal, jadi transfer yang terputus dilanjutkan dari blok
 //! terakhir, dan blok yang rusak karena PC mati mendadak ketahuan.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, Mutex};
@@ -18,9 +17,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED};
-
 use crate::flow::{self, Flow, Sink};
+use crate::lang::{tr, trf};
+use crate::os::{self, KeepAwake};
 use crate::steam;
 
 const MAX_FRAME: usize = 64 << 20;
@@ -31,10 +30,19 @@ const PREPARE_TIMEOUT: Duration = Duration::from_secs(3600);
 /// Berapa lama kedua PC mencoba menyambung lagi setelah kabel terputus.
 const RECONNECT: Duration = Duration::from_secs(120);
 
-const DIFFERENT: &str =
-    "Akun Steam di kedua PC berbeda. Game hanya bisa disalin antar PC yang login dengan akun yang sama.";
-const OTHER_OWNER: &str =
-    "Game ini dipasang oleh akun Steam lain. Hanya game milik akun yang sedang login yang bisa disalin.";
+fn different_account() -> &'static str {
+    tr(
+        "Akun Steam di kedua PC berbeda. Game hanya bisa disalin antar PC yang login dengan akun yang sama.",
+        "The two PCs use different Steam accounts. Games can only be copied between PCs signed in to the same account.",
+    )
+}
+
+fn other_owner() -> &'static str {
+    tr(
+        "Game ini dipasang oleh akun Steam lain. Hanya game milik akun yang sedang login yang bisa disalin.",
+        "This game was installed by another Steam account. Only games of the signed-in account can be copied.",
+    )
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Entry {
@@ -43,11 +51,25 @@ pub struct Entry {
     pub size: u64,
     pub mtime: u64,
     pub dir: bool,
+    /// Isi Workshop, bukan folder game.
+    #[serde(default)]
+    pub workshop: bool,
+    /// File program di Linux.
+    #[serde(default)]
+    pub exec: bool,
+    /// Tujuan symlink (Linux). Entri ini tidak punya isi.
+    #[serde(default)]
+    pub link: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum Kind {
-    Game { appid: u32, install_dir: String, manifest: String },
+pub struct GameInfo {
+    pub appid: u32,
+    pub install_dir: String,
+    /// Isi appmanifest di PC pengirim.
+    pub manifest: String,
+    /// Isi appworkshop, kalau game punya isi Workshop.
+    pub workshop: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -58,22 +80,47 @@ pub struct Offer {
     /// SteamID64 yang login di PC pengirim.
     pub account: u64,
     pub title: String,
-    pub kind: Kind,
+    pub game: GameInfo,
     pub entries: Vec<Entry>,
+    pub batch: Option<Batch>,
+}
+
+/// Beberapa game yang dikirim bergantian dan cukup disetujui sekali.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Batch {
+    pub id: String,
+    pub games: Vec<BatchGame>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BatchGame {
+    pub appid: u32,
+    pub name: String,
+    pub size: u64,
 }
 
 /// Pesan pertama dari setiap koneksi.
 #[derive(Serialize, Deserialize)]
 pub enum Request {
-    Offer(Offer),
+    Offer(Box<Offer>),
     /// Jalur data untuk transfer yang sudah disetujui.
     Data { token: String },
+    /// Game apa yang sudah ada di sana. Hanya dijawab untuk akun yang sama.
+    Info { account: u64 },
+    /// Tes kabel: sisa koneksi ini hanya data kosong.
+    Speed,
 }
 
 #[derive(Serialize, Deserialize)]
 enum Answer {
-    Accept { account: u64, token: String, need: Vec<Need> },
-    Reject { reason: String },
+    Accept {
+        account: u64,
+        token: String,
+        need: Vec<Need>,
+        /// Hash blok dari game yang sudah terpasang: (file, blok, hash).
+        have: Vec<(u32, u32, String)>,
+    },
+    Reject { reason: String, declined: bool },
 }
 
 /// Blok yang masih perlu dikirim dari satu file; None berarti semuanya.
@@ -87,6 +134,8 @@ struct Need {
 #[derive(Serialize, Deserialize)]
 enum End {
     Done,
+    /// Pengirim: blok dari `have` yang isinya sama, jadi tidak perlu dikirim.
+    Skip(Vec<(u32, u32)>),
     Failed(String),
     Cancelled,
 }
@@ -99,6 +148,8 @@ pub type Doors = Mutex<HashMap<String, mpsc::Sender<TcpStream>>>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
+    /// Menunggu giliran dalam pengiriman beberapa game.
+    Queued,
     Preparing,
     /// Pengirim: menunggu PC lain. Penerima: menunggu pengguna.
     Waiting,
@@ -122,6 +173,13 @@ pub struct Transfer {
     pub title: String,
     pub peer: String,
     pub incoming: bool,
+    pub appid: AtomicU64,
+    pub build: AtomicU64,
+    pub batch: Mutex<Option<Batch>>,
+    /// Ditolak oleh pengguna di PC penerima.
+    pub declined: AtomicBool,
+    /// Ada file .exe, jadi ini game versi Windows.
+    pub windows_build: AtomicBool,
     pub total: AtomicU64,
     pub done: AtomicU64,
     /// Byte yang benar-benar lewat kabel, dari semua percobaan.
@@ -148,6 +206,11 @@ impl Transfer {
             title,
             peer,
             incoming,
+            appid: AtomicU64::new(0),
+            build: AtomicU64::new(0),
+            batch: Mutex::default(),
+            declined: AtomicBool::new(false),
+            windows_build: AtomicBool::new(false),
             total: AtomicU64::new(0),
             done: AtomicU64::new(0),
             moved: AtomicU64::new(0),
@@ -189,7 +252,7 @@ impl Transfer {
 
     pub fn check_cancel(&self) -> io::Result<()> {
         if self.cancelled.load(Relaxed) {
-            Err(io::Error::other("Dibatalkan"))
+            Err(io::Error::other(tr("Dibatalkan", "Cancelled")))
         } else {
             Ok(())
         }
@@ -243,6 +306,10 @@ impl Transfer {
             fs::remove_dir_all(&dir)?;
         }
         let _ = fs::remove_file(journal_path(&dir));
+        let workshop = workshop_staging(&dir);
+        if workshop.exists() {
+            fs::remove_dir_all(&workshop)?;
+        }
         *self.staging.lock().unwrap() = None;
         Ok(())
     }
@@ -250,7 +317,7 @@ impl Transfer {
     pub fn finish(&self, result: io::Result<State>) {
         self.set_state(match result {
             Ok(s) => s,
-            Err(_) if self.cancelled.load(Relaxed) => State::Failed("Dibatalkan".into()),
+            Err(_) if self.cancelled.load(Relaxed) => State::Failed(tr("Dibatalkan", "Cancelled").into()),
             Err(e) => State::Failed(explain(&e)),
         });
     }
@@ -269,8 +336,8 @@ fn retryable(e: &io::Error) -> bool {
 fn explain(e: &io::Error) -> String {
     use io::ErrorKind::*;
     match e.kind() {
-        TimedOut | WouldBlock => "Tidak ada respons dari PC lain. Periksa kabelnya, lalu kirim ulang.".into(),
-        _ if retryable(e) => "Koneksi terputus atau dibatalkan dari PC lain. Kirim ulang untuk melanjutkan.".into(),
+        TimedOut | WouldBlock => tr("Tidak ada respons dari PC lain. Periksa kabelnya, lalu kirim ulang.", "No response from the other PC. Check the cable, then send again.").into(),
+        _ if retryable(e) => tr("Koneksi terputus atau dibatalkan dari PC lain. Kirim ulang untuk melanjutkan.", "The connection was lost or cancelled on the other PC. Send again to resume.").into(),
         _ => e.to_string(),
     }
 }
@@ -281,10 +348,10 @@ pub fn bad(msg: impl Into<String>) -> io::Error {
 
 // ---------------------------------------------------------------- framing
 
-fn send_msg<T: Serialize>(s: &mut TcpStream, msg: &T) -> io::Result<()> {
+pub fn send_msg<T: Serialize>(s: &mut TcpStream, msg: &T) -> io::Result<()> {
     let body = serde_json::to_vec(msg)?;
     if body.len() > MAX_FRAME {
-        return Err(bad("Terlalu banyak file dalam satu transfer"));
+        return Err(bad(tr("Terlalu banyak file dalam satu transfer", "Too many files in one transfer")));
     }
     let mut out = Vec::with_capacity(body.len() + 4);
     out.extend_from_slice(&(body.len() as u32).to_le_bytes());
@@ -292,12 +359,12 @@ fn send_msg<T: Serialize>(s: &mut TcpStream, msg: &T) -> io::Result<()> {
     s.write_all(&out)
 }
 
-fn recv_msg<T: DeserializeOwned>(s: &mut TcpStream) -> io::Result<T> {
+pub fn recv_msg<T: DeserializeOwned>(s: &mut TcpStream) -> io::Result<T> {
     let mut len = [0u8; 4];
     s.read_exact(&mut len)?;
     let len = u32::from_le_bytes(len) as usize;
     if len > MAX_FRAME {
-        return Err(bad("Pesan terlalu besar"));
+        return Err(bad(tr("Pesan terlalu besar", "Message is too large")));
     }
     // `take` + read_to_end: memori hanya dipakai sebanyak data yang datang.
     let mut body = Vec::new();
@@ -313,7 +380,7 @@ pub fn recv_request(s: &mut TcpStream) -> io::Result<Request> {
     recv_msg(s)
 }
 
-fn connect(addr: SocketAddr) -> io::Result<TcpStream> {
+pub fn connect(addr: SocketAddr) -> io::Result<TcpStream> {
     let s = TcpStream::connect_timeout(&addr, Duration::from_secs(5))?;
     tune(&s)?;
     Ok(s)
@@ -365,16 +432,40 @@ fn mtime_secs(meta: &fs::Metadata) -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Kumpulkan entri di bawah `path`. Symlink dan junction dilewati.
+/// `..` hanya boleh di awal: di tengah, ia bisa keluar folder lewat tautan lain.
+fn safe_link(rel: &str, target: &str) -> bool {
+    let mut depth = rel.split('/').count() - 1;
+    let mut descended = false;
+    !target.is_empty()
+        && !target.starts_with('/')
+        && target.split('/').all(|part| match part {
+            "" | "." => true,
+            ".." if !descended && depth > 0 => {
+                depth -= 1;
+                true
+            }
+            name => {
+                descended = true;
+                name != ".." && safe_component(name)
+            }
+        })
+}
+
+/// Kumpulkan entri di bawah `path`.
 fn walk(path: &Path, rel: &str, files: &mut Vec<(PathBuf, Entry)>) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {
+        // Hanya tautan yang tetap berada di dalam folder game.
+        if let Some(target) = os::link_target(path).filter(|t| safe_link(rel, t)) {
+            let entry = Entry { path: rel.to_string(), size: 0, mtime: 0, dir: false, workshop: false, exec: false, link: Some(target) };
+            files.push((path.to_path_buf(), entry));
+        }
         return Ok(());
     }
     let dir = meta.is_dir();
     if !rel.is_empty() {
         let size = if dir { 0 } else { meta.len() };
-        let entry = Entry { path: rel.to_string(), size, mtime: mtime_secs(&meta), dir };
+        let entry = Entry { path: rel.to_string(), size, mtime: mtime_secs(&meta), dir, workshop: false, exec: !dir && os::is_executable(&meta), link: None };
         files.push((path.to_path_buf(), entry));
     }
     if dir {
@@ -383,7 +474,7 @@ fn walk(path: &Path, rel: &str, files: &mut Vec<(PathBuf, Entry)>) -> io::Result
             let name = child.file_name();
             let name = name
                 .to_str()
-                .ok_or_else(|| bad(format!("Nama file tidak didukung: {}", child.path().display())))?;
+                .ok_or_else(|| bad(trf!("Nama file tidak didukung: {}", "Unsupported file name: {}", child.path().display())))?;
             let rel = if rel.is_empty() { name.to_string() } else { format!("{rel}/{name}") };
             walk(&child.path(), &rel, files)?;
         }
@@ -391,33 +482,25 @@ fn walk(path: &Path, rel: &str, files: &mut Vec<(PathBuf, Entry)>) -> io::Result
     Ok(())
 }
 
-fn collect(g: &steam::Game) -> io::Result<(Kind, Vec<(PathBuf, Entry)>)> {
+fn collect(g: &steam::Game) -> io::Result<(GameInfo, Vec<(PathBuf, Entry)>)> {
     // Baca ulang manifest: Steam bisa saja mulai meng-update game.
     let manifest = fs::read_to_string(g.manifest_path())?;
     if !steam::parse_manifest(&manifest, &g.library).is_some_and(|m| m.ready) {
-        return Err(bad("Game sedang di-update Steam. Tunggu sampai selesai."));
+        return Err(bad(tr("Game sedang di-update Steam. Tunggu sampai selesai.", "Steam is updating this game. Wait until it finishes.")));
     }
     let mut files = Vec::new();
     walk(&g.path(), "", &mut files)?;
-    Ok((Kind::Game { appid: g.appid, install_dir: g.install_dir.clone(), manifest }, files))
-}
-
-/// Cegah Windows masuk mode sleep selama transfer berjalan.
-struct KeepAwake;
-
-impl KeepAwake {
-    fn new() -> Self {
-        // SAFETY: hanya mengubah status daya milik thread ini.
-        unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
-        KeepAwake
+    let mut workshop = None;
+    let content = steam::workshop_dir(&g.library, g.appid);
+    if content.is_dir() {
+        if let Ok(text) = fs::read_to_string(steam::workshop_manifest_path(&g.library, g.appid)) {
+            let start = files.len();
+            walk(&content, "", &mut files)?;
+            files[start..].iter_mut().for_each(|f| f.1.workshop = true);
+            workshop = Some(text);
+        }
     }
-}
-
-impl Drop for KeepAwake {
-    fn drop(&mut self) {
-        // SAFETY: seperti di atas; mengembalikan keadaan normal.
-        unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
-    }
+    Ok((GameInfo { appid: g.appid, install_dir: g.install_dir.clone(), manifest, workshop }, files))
 }
 
 /// Hak eksklusif atas satu folder sementara, supaya dua transfer game yang sama
@@ -432,7 +515,7 @@ impl Claim {
         if CLAIMS.lock().unwrap().insert(dir.to_path_buf()) {
             Ok(Claim(dir.to_path_buf()))
         } else {
-            Err(bad("Game ini sedang diterima dalam transfer lain"))
+            Err(bad(tr("Game ini sedang diterima dalam transfer lain", "This game is already being received in another transfer")))
         }
     }
 }
@@ -447,32 +530,24 @@ impl Drop for Claim {
 fn check_owner(manifest: &str, account: u64) -> io::Result<()> {
     match steam::parse_manifest(manifest, Path::new("")).and_then(|g| g.owner) {
         Some(owner) if owner == account => Ok(()),
-        _ => Err(bad(OTHER_OWNER)),
+        _ => Err(bad(other_owner())),
     }
 }
 
 /// Pemeriksaan di sisi penerima, tanpa mempercayai pengirim.
 fn verify_offer(verify: &Verify, offer: &Offer) -> io::Result<u64> {
-    let Kind::Game { manifest, .. } = &offer.kind;
     let id = verify()?;
     if offer.account != id {
-        return Err(bad(DIFFERENT));
+        return Err(bad(different_account()));
     }
-    check_owner(manifest, id)?;
+    check_owner(&offer.game.manifest, id)?;
     Ok(id)
 }
 
-/// Token acak dari generator kriptografi Windows.
+/// Token acak dari generator kriptografi sistem.
 fn token() -> io::Result<String> {
-    use windows_sys::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
     let mut b = [0u8; 16];
-    // SAFETY: panjang yang diberikan sesuai dengan buffer.
-    let status = unsafe {
-        BCryptGenRandom(std::ptr::null_mut(), b.as_mut_ptr(), b.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
-    };
-    if status != 0 {
-        return Err(io::Error::other("Generator angka acak Windows gagal"));
-    }
+    os::random(&mut b)?;
     Ok(b.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -489,8 +564,8 @@ fn settle(t: &Transfer, s: &mut TcpStream, e: io::Error) -> io::Error {
     }
     if wait_readable(t, s, Duration::from_secs(2)).is_ok() {
         match recv_msg(s) {
-            Ok(End::Failed(m)) => return bad(format!("PC lain: {m}")),
-            Ok(End::Cancelled) => return bad("Dibatalkan dari PC lain."),
+            Ok(End::Failed(m)) => return bad(trf!("PC lain: {m}", "Other PC: {m}")),
+            Ok(End::Cancelled) => return bad(tr("Dibatalkan dari PC lain.", "Cancelled on the other PC.")),
             _ => {}
         }
     }
@@ -507,13 +582,14 @@ pub fn send(
     from: String,
     verify: &Verify,
     game: &steam::Game,
+    batch: Option<&Batch>,
 ) -> io::Result<State> {
     let _awake = KeepAwake::new();
     let session = token()?;
     let (mut alive, mut moved) = (Instant::now(), 0);
     loop {
         let result = match find() {
-            Some(addr) => send_once(t, addr, &from, &session, verify, game),
+            Some(addr) => send_once(t, addr, &from, &session, verify, game, batch),
             None => Err(io::ErrorKind::NotConnected.into()),
         };
         let e = match result {
@@ -540,14 +616,14 @@ fn send_once(
     session: &str,
     verify: &Verify,
     game: &steam::Game,
+    batch: Option<&Batch>,
 ) -> io::Result<State> {
-    let (kind, files) = collect(game)?;
+    let (info, files) = collect(game)?;
     if files.is_empty() {
-        return Err(bad("Tidak ada file untuk dikirim"));
+        return Err(bad(tr("Tidak ada file untuk dikirim", "There are no files to send")));
     }
-    let Kind::Game { manifest, .. } = &kind;
     let account = verify()?;
-    check_owner(manifest, account)?;
+    check_owner(&info.manifest, account)?;
     let total = files.iter().map(|f| f.1.size).sum();
     t.total.store(total, Relaxed);
 
@@ -561,28 +637,53 @@ fn send_once(
         from: from.into(),
         account,
         title: t.title.clone(),
-        kind,
+        game: info,
         entries: files.iter().map(|f| f.1.clone()).collect(),
+        batch: batch.cloned(),
     };
-    send_msg(&mut s, &Request::Offer(offer))?;
+    send_msg(&mut s, &Request::Offer(Box::new(offer)))?;
     wait_readable(t, &s, PREPARE_TIMEOUT)?;
-    let (token, need) = match recv_msg(&mut s)? {
-        Answer::Reject { reason } => return Err(bad(reason)),
+    let (token, need, have) = match recv_msg(&mut s)? {
+        Answer::Reject { reason, declined } => {
+            t.declined.store(declined, Relaxed);
+            return Err(bad(reason));
+        }
         // Akun bisa berganti selama menunggu persetujuan, jadi periksa lagi.
         Answer::Accept { account: theirs, .. } if theirs != account || verify()? != account => {
-            return Err(bad(DIFFERENT));
+            return Err(bad(different_account()));
         }
-        Answer::Accept { token, need, .. } => (token, need),
+        Answer::Accept { token, need, have, .. } => (token, need, have),
     };
+
+    // Game sudah ada di sana: cari blok yang isinya sama.
+    if !have.is_empty() {
+        t.set_state(State::Preparing);
+    }
+    let same = match same_blocks(t, &files, &have) {
+        Ok(same) => same,
+        Err(e) => return Err(settle(t, &mut s, e)),
+    };
+    send_msg(&mut s, &End::Skip(same.iter().copied().collect()))?;
+    if let Err(e) = wait_readable(t, &s, PREPARE_TIMEOUT) {
+        return Err(settle(t, &mut s, e));
+    }
+    match recv_msg(&mut s)? {
+        End::Done => {}
+        End::Failed(m) => return Err(bad(trf!("PC penerima: {m}", "Receiving PC: {m}"))),
+        _ => return Err(bad(tr("Dibatalkan dari PC lain.", "Cancelled on the other PC."))),
+    }
 
     let mut blocks = Vec::new();
     let mut bytes = 0;
     for n in need {
-        let entry = files.get(n.file as usize).filter(|f| !f.1.dir).ok_or_else(|| bad("Permintaan tidak valid"))?;
+        let entry = files.get(n.file as usize).filter(|f| !f.1.dir && f.1.link.is_none()).ok_or_else(|| bad(tr("Permintaan tidak valid", "Invalid request")))?;
         let count = flow::chunk_count(entry.1.size);
         for c in n.chunks.unwrap_or_else(|| (0..count).collect()) {
             if c >= count {
-                return Err(bad("Permintaan tidak valid"));
+                return Err(bad(tr("Permintaan tidak valid", "Invalid request")));
+            }
+            if same.contains(&(n.file, c)) {
+                continue;
             }
             bytes += flow::chunk_len(entry.1.size, c);
             blocks.push((n.file, c));
@@ -603,7 +704,7 @@ fn send_once(
             let size = |i: u32| files[i as usize].1.size;
             let open = |i: u32| {
                 let (path, entry) = &files[i as usize];
-                File::open(path).map_err(|e| bad(format!("{} tidak bisa dibaca: {e}", entry.path)))
+                File::open(path).map_err(|e| bad(trf!("{} tidak bisa dibaca: {e}", "{} could not be read: {e}", entry.path)))
             };
             flow::send(&flow, socks, blocks, &size, &open)
         });
@@ -617,9 +718,39 @@ fn send_once(
     }
     match recv_msg(&mut s)? {
         End::Done => Ok(t.summary()),
-        End::Failed(m) => Err(bad(format!("PC penerima: {m}"))),
-        End::Cancelled => Err(bad("Dibatalkan dari PC lain.")),
+        End::Failed(m) => Err(bad(trf!("PC penerima: {m}", "Receiving PC: {m}"))),
+        _ => Err(bad(tr("Dibatalkan dari PC lain.", "Cancelled on the other PC."))),
     }
+}
+
+/// Dari blok yang dimiliki penerima, mana yang hash-nya sama dengan file di sini.
+fn same_blocks(t: &Transfer, files: &[(PathBuf, Entry)], have: &[(u32, u32, String)]) -> io::Result<HashSet<(u32, u32)>> {
+    let next = AtomicUsize::new(0);
+    let same = Mutex::new(HashSet::new());
+    thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                let mut buf = Vec::new();
+                while let Some((file, chunk, hash)) = have.get(next.fetch_add(1, Relaxed)) {
+                    if t.check_cancel().is_err() {
+                        break;
+                    }
+                    let Some((path, e)) = files.get(*file as usize) else { continue };
+                    if e.dir || *chunk >= flow::chunk_count(e.size) {
+                        continue;
+                    }
+                    let mine = File::open(path)
+                        .and_then(|f| flow::hash_chunk(&f, *chunk, flow::chunk_len(e.size, *chunk), &mut buf));
+                    // Yang tidak terbaca dikirim biasa, supaya kesalahannya muncul di sana.
+                    if mine.is_ok_and(|h| h.to_hex().as_str() == hash) {
+                        same.lock().unwrap().insert((*file, *chunk));
+                    }
+                }
+            });
+        }
+    });
+    t.check_cancel()?;
+    Ok(same.into_inner().unwrap())
 }
 
 // --------------------------------------------------------------- penerima
@@ -631,47 +762,100 @@ struct Plan {
     dir: PathBuf,
     manifest: PathBuf,
     manifest_text: String,
+    /// Game sudah terpasang, jadi diperbarui.
+    update: bool,
+    workshop_dir: PathBuf,
+    /// Lokasi dan isi manifest Workshop, kalau pengirim punya isinya.
+    workshop: Option<(PathBuf, String)>,
 }
 
-fn plan(offer: &Offer, library: &Path) -> io::Result<Plan> {
-    let Kind::Game { appid, install_dir, manifest: text } = &offer.kind;
+impl Plan {
+    fn staging_for(&self, e: &Entry) -> PathBuf {
+        if e.workshop {
+            workshop_staging(&self.staging)
+        } else {
+            self.staging.clone()
+        }
+    }
+
+    /// File lama yang bloknya mungkin bisa dipakai lagi.
+    fn old_file(&self, e: &Entry) -> Option<PathBuf> {
+        let root = if e.workshop {
+            &self.workshop_dir
+        } else if self.update {
+            &self.dir
+        } else {
+            return None;
+        };
+        Some(root.join(safe_relative(&e.path)?))
+    }
+}
+
+fn workshop_staging(staging: &Path) -> PathBuf {
+    let mut name = staging.as_os_str().to_owned();
+    name.push("-workshop");
+    name.into()
+}
+
+/// Tempat versi lama disisihkan selama pergantian.
+fn aside(dir: &Path) -> PathBuf {
+    let mut name = dir.as_os_str().to_owned();
+    name.push(".usbc-old");
+    name.into()
+}
+
+fn plan(offer: &Offer, library: &Path, account: u64) -> io::Result<Plan> {
+    let GameInfo { appid, install_dir, manifest: text, workshop } = &offer.game;
     let parsed = steam::parse_manifest(text, library);
     if !safe_component(install_dir)
         || !parsed.is_some_and(|g| g.appid == *appid && g.install_dir == *install_dir)
     {
-        return Err(bad("Manifest game tidak valid"));
+        return Err(bad(tr("Manifest game tidak valid", "Invalid game manifest")));
     }
     let common = library.join("steamapps").join("common");
     let dir = common.join(install_dir);
     let manifest = steam::manifest_path(library, *appid);
-    // Steam kadang meninggalkan folder kosong setelah uninstall.
-    // `remove_dir` hanya berhasil untuk folder kosong, jadi isi tidak pernah terhapus.
-    if !manifest.exists() {
-        let _ = fs::remove_dir(&dir);
-    }
-    if dir.exists() || manifest.exists() {
-        return Err(bad(format!(
-            "\"{}\" sudah ada atau sedang diunduh di library Steam penerima. Uninstall dulu di Steam, lalu kirim ulang.",
-            offer.title
-        )));
+    let workshop_dir = steam::workshop_dir(library, *appid);
+    // Kalau pergantian sebelumnya terhenti, selesaikan dulu.
+    recover(&dir)?;
+    recover(&workshop_dir)?;
+
+    let update = manifest.exists() && dir.exists();
+    if update {
+        let ours = fs::read_to_string(&manifest)
+            .ok()
+            .and_then(|t| steam::parse_manifest(&t, library))
+            .is_some_and(|g| g.ready && g.install_dir == *install_dir && g.owner == Some(account));
+        if !ours {
+            return Err(bad(trf!(
+                "\"{}\" di PC penerima belum terpasang penuh atau milik akun lain. Selesaikan atau uninstall di Steam dulu.",
+                "\"{}\" on the receiving PC is not fully installed or belongs to another account. Finish or uninstall it in Steam first.",
+                offer.title
+            )));
+        }
+    } else {
+        // Steam kadang meninggalkan folder kosong setelah uninstall.
+        // `remove_dir` hanya berhasil untuk folder kosong, jadi isi tidak pernah terhapus.
+        if !manifest.exists() {
+            let _ = fs::remove_dir(&dir);
+        }
+        if dir.exists() || manifest.exists() {
+            return Err(bad(trf!(
+                "\"{}\" sudah ada atau sedang diunduh di library Steam penerima. Uninstall dulu di Steam, lalu kirim ulang.",
+                "\"{}\" already exists or is downloading in the receiving Steam library. Uninstall it in Steam first, then send again.",
+                offer.title
+            )));
+        }
     }
     Ok(Plan {
         staging: common.join(format!(".steam-usbc-{appid}")),
         dir,
         manifest,
         manifest_text: text.clone(),
+        update,
+        workshop_dir,
+        workshop: workshop.clone().map(|w| (steam::workshop_manifest_path(library, *appid), w)),
     })
-}
-
-fn free_space(path: &Path) -> Option<u64> {
-    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    let mut free = 0u64;
-    // SAFETY: `wide` diakhiri nol dan `free` hidup selama pemanggilan.
-    let ok = unsafe {
-        GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut())
-    };
-    (ok != 0).then_some(free)
 }
 
 /// Tunggu sampai ada data (atau koneksi ditutup) tanpa memblokir di dalam `recv`:
@@ -757,7 +941,7 @@ fn receive_once(
     t.total.store(offer.entries.iter().fold(0, |a, e| e.size.saturating_add(a)), Relaxed);
     // Tawaran yang tidak sah ditolak sebelum pengguna sempat melihat tombol Terima.
     if let Err(e) = verify_offer(verify, offer) {
-        send_msg(s, &Answer::Reject { reason: format!("PC penerima: {}", explain(&e)) })?;
+        send_msg(s, &Answer::Reject { reason: trf!("PC penerima: {}", "Receiving PC: {}", explain(&e)), declined: false })?;
         return Err(e);
     }
     if t.decision.lock().unwrap().is_none() {
@@ -766,8 +950,9 @@ fn receive_once(
     let dest = match wait_decision(t, s)? {
         Decision::Accept(d) => d,
         Decision::Reject => {
-            send_msg(s, &Answer::Reject { reason: "Ditolak oleh PC penerima".into() })?;
-            return Err(bad("Ditolak"));
+            let reason = tr("Ditolak oleh PC penerima", "Declined by the receiving PC").into();
+            send_msg(s, &Answer::Reject { reason, declined: true })?;
+            return Err(bad(tr("Ditolak", "Declined")));
         }
     };
 
@@ -776,43 +961,53 @@ fn receive_once(
         t.set_state(State::Preparing);
     }
     let prepared = verify_offer(verify, offer).and_then(|account| {
-        let plan = plan(offer, &dest)?;
+        let plan = plan(offer, &dest, account)?;
         let claim = Claim::new(&plan.staging)?;
         *t.staging.lock().unwrap() = Some(plan.staging.clone());
         let inbox = Inbox::prepare(t, offer, &plan)?;
-        Ok((account, claim, plan, inbox, token()?))
+        let have = inbox.reusable(t, &plan)?;
+        Ok((account, claim, plan, inbox, have, token()?))
     });
-    let (account, _claim, plan, inbox, token) = match prepared {
+    let (account, _claim, plan, inbox, have, token) = match prepared {
         Ok(p) => p,
         Err(e) => {
-            send_msg(s, &Answer::Reject { reason: explain(&e) })?;
+            send_msg(s, &Answer::Reject { reason: explain(&e), declined: false })?;
             return Err(e);
         }
     };
-    let blocks = inbox.blocks();
-    let bytes: u64 = blocks.iter().map(|&(f, c)| flow::chunk_len(inbox.size(f), c)).sum();
-    t.done.store(t.total.load(Relaxed) - bytes, Relaxed);
 
     let (door, arrivals) = mpsc::channel();
     doors.lock().unwrap().insert(token.clone(), door);
     let flow = Flow::new(t, abort);
-    let result = send_msg(s, &Answer::Accept { account, token: token.clone(), need: inbox.need.clone() })
-        .and_then(|()| {
-            t.run();
-            flow::receive(&flow, blocks, &inbox, || loop {
-                flow.check()?;
-                if let Ok(sock) = arrivals.recv_timeout(Duration::from_millis(100)) {
-                    break Ok(sock);
-                }
-            })
-        });
+    let answer = Answer::Accept { account, token: token.clone(), need: inbox.need.clone(), have: have.clone() };
+    let result = send_msg(s, &answer).and_then(|()| {
+        wait_readable(t, s, PREPARE_TIMEOUT)?;
+        let same: HashSet<(u32, u32)> = match recv_msg(s)? {
+            End::Skip(same) => same.into_iter().collect(),
+            End::Failed(m) => return Err(bad(trf!("PC lain: {m}", "Other PC: {m}"))),
+            _ => return Err(bad(tr("Dibatalkan dari PC lain.", "Cancelled on the other PC."))),
+        };
+        inbox.reuse(t, &plan, &have, &same)?;
+        let mut blocks = inbox.blocks();
+        blocks.retain(|b| !same.contains(b));
+        let bytes: u64 = blocks.iter().map(|&(f, c)| flow::chunk_len(inbox.size(f), c)).sum();
+        t.done.store(t.total.load(Relaxed).saturating_sub(bytes), Relaxed);
+        send_msg(s, &End::Done)?;
+        t.run();
+        flow::receive(&flow, blocks, &inbox, || loop {
+            flow.check()?;
+            if let Ok(sock) = arrivals.recv_timeout(Duration::from_millis(100)) {
+                break Ok(sock);
+            }
+        })
+    });
     doors.lock().unwrap().remove(&token);
     if let Err(e) = result {
         return Err(settle(t, s, e));
     }
 
     t.set_state(State::Finishing);
-    let result = finalize(&plan, &inbox.paths);
+    let result = finalize(&plan, inbox.entries, &inbox.paths);
     // Kalau pengirim sudah hilang, hasil di sisi ini tetap berlaku.
     let _ = send_msg(s, &result.as_ref().map_or_else(|e| End::Failed(explain(e)), |()| End::Done));
     result?;
@@ -822,6 +1017,33 @@ fn receive_once(
 // ----------------------------------------------------------------- jurnal
 
 /// Di sebelah folder sementara, supaya tidak ikut pindah ke folder game.
+fn copy_chunk(from: &File, to: &File, mut at: u64, len: u64) -> io::Result<()> {
+    let mut buf = vec![0; 1 << 20];
+    let end = at + len;
+    while at < end {
+        let n = (end - at).min(buf.len() as u64) as usize;
+        let read = os::read_at(from, &mut buf[..n], at)?;
+        if read == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let mut done = 0;
+        while done < read {
+            done += os::write_at(to, &buf[done..read], at + done as u64)?;
+        }
+        at += read as u64;
+    }
+    Ok(())
+}
+
+/// Kunci jurnal. Tanda '*' tidak sah di nama file Windows, jadi tidak bentrok.
+fn journal_key(e: &Entry) -> String {
+    if e.workshop {
+        format!("*{}", e.path)
+    } else {
+        e.path.clone()
+    }
+}
+
 fn journal_path(staging: &Path) -> PathBuf {
     staging.with_extension("journal")
 }
@@ -842,6 +1064,8 @@ struct Inbox<'a> {
     paths: Vec<PathBuf>,
     need: Vec<Need>,
     journal: Mutex<File>,
+    /// File yang sebagian bloknya disalin dari versi lama.
+    reused: Mutex<HashSet<u32>>,
 }
 
 impl<'a> Inbox<'a> {
@@ -849,8 +1073,11 @@ impl<'a> Inbox<'a> {
         let entries = &offer.entries;
         let mut paths = Vec::with_capacity(entries.len());
         for e in entries {
-            let rel = safe_relative(&e.path).ok_or_else(|| bad(format!("Path tidak aman: {}", e.path)))?;
-            paths.push(plan.staging.join(rel));
+            let rel = safe_relative(&e.path).ok_or_else(|| bad(trf!("Path tidak aman: {}", "Unsafe path: {}", e.path)))?;
+            if e.link.as_deref().is_some_and(|target| !safe_link(&e.path, target)) {
+                return Err(bad(trf!("Path tidak aman: {}", "Unsafe path: {}", e.path)));
+            }
+            paths.push(plan.staging_for(e).join(rel));
         }
         fs::create_dir_all(&plan.staging)?;
         let dirs: BTreeSet<&Path> = entries
@@ -872,16 +1099,85 @@ impl<'a> Inbox<'a> {
             let allocated = n.chunks.is_some();
             if allocated { sum } else { sum.saturating_add(size) }
         });
-        if let Some(free) = free_space(&plan.staging).filter(|free| *free < bytes) {
+        if let Some(free) = os::free_space(&plan.staging).filter(|free| *free < bytes) {
             let _ = fs::remove_dir(&plan.staging);
             let gb = |b: u64| b as f64 / 1e9;
-            return Err(bad(format!("Ruang disk kurang: perlu {:.1} GB, tersedia {:.1} GB", gb(bytes), gb(free))));
+            return Err(bad(trf!("Ruang disk kurang: perlu {:.1} GB, tersedia {:.1} GB", "Not enough disk space: {:.1} GB needed, {:.1} GB free", gb(bytes), gb(free))));
         }
 
         let mut journal = OpenOptions::new().create(true).append(true).open(journal)?;
         // Baris terakhir bisa terpotong kalau PC mati mendadak.
         journal.write_all(b"\n")?;
-        Ok(Self { entries, paths, need, journal: Mutex::new(journal) })
+        Ok(Self { entries, paths, need, journal: Mutex::new(journal), reused: Mutex::default() })
+    }
+
+    /// Hash blok yang diperlukan, dihitung dari versi yang sudah terpasang.
+    fn reusable(&self, t: &Transfer, plan: &Plan) -> io::Result<Vec<(u32, u32, String)>> {
+        let blocks = self.blocks();
+        let next = AtomicUsize::new(0);
+        let have = Mutex::new(Vec::new());
+        thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    let mut buf = Vec::new();
+                    while let Some(&(file, chunk)) = blocks.get(next.fetch_add(1, Relaxed)) {
+                        if t.check_cancel().is_err() {
+                            break;
+                        }
+                        let e = &self.entries[file as usize];
+                        let Some(old) = plan.old_file(e) else { continue };
+                        let len = flow::chunk_len(e.size, chunk);
+                        let hash = File::open(old).and_then(|f| {
+                            if f.metadata()?.len() < chunk as u64 * flow::CHUNK + len {
+                                return Err(io::ErrorKind::UnexpectedEof.into());
+                            }
+                            flow::hash_chunk(&f, chunk, len, &mut buf)
+                        });
+                        if let Ok(h) = hash {
+                            have.lock().unwrap().push((file, chunk, h.to_hex().to_string()));
+                        }
+                    }
+                });
+            }
+        });
+        t.check_cancel()?;
+        Ok(have.into_inner().unwrap())
+    }
+
+    /// Salin blok yang sama dari versi lama ke folder sementara. Disalin, bukan
+    /// ditautkan, supaya game lama tetap utuh kalau transfer gagal.
+    fn reuse(&self, t: &Transfer, plan: &Plan, have: &[(u32, u32, String)], same: &HashSet<(u32, u32)>) -> io::Result<()> {
+        let mut files: BTreeMap<u32, Vec<(u32, &str)>> = BTreeMap::new();
+        for (file, chunk, hash) in have.iter().filter(|h| same.contains(&(h.0, h.1))) {
+            files.entry(*file).or_default().push((*chunk, hash));
+        }
+        let wanted = self.blocks();
+        let mut buf = Vec::new();
+        for (file, chunks) in files {
+            let e = &self.entries[file as usize];
+            let Some(old) = plan.old_file(e) else { continue };
+            let old = File::open(old)?;
+            let new = self.open(file)?;
+            self.reused.lock().unwrap().insert(file);
+            for &(chunk, hash) in &chunks {
+                t.check_cancel()?;
+                let len = flow::chunk_len(e.size, chunk);
+                let found = flow::hash_chunk(&old, chunk, len, &mut buf)?;
+                if found.to_hex().as_str() != hash {
+                    return Err(bad(tr(
+                        "Game di PC penerima berubah saat sedang diperbarui. Kirim ulang.",
+                        "The game on the receiving PC changed while being updated. Send it again.",
+                    )));
+                }
+                copy_chunk(&old, &new, chunk as u64 * flow::CHUNK, len)?;
+                self.record(file, chunk, &found)?;
+            }
+            // Tidak ada blok yang akan datang lewat kabel: selesaikan di sini.
+            if wanted.iter().filter(|b| b.0 == file).count() == chunks.len() {
+                self.complete(file, &new)?;
+            }
+        }
+        Ok(())
     }
 
     fn blocks(&self) -> Vec<(u32, u32)> {
@@ -903,7 +1199,7 @@ fn missing(t: &Transfer, entries: &[Entry], paths: &[PathBuf], journal: &[u8]) -
     let trusted = t.trusted.load(Relaxed);
     let have = |i: usize, buf: &mut Vec<u8>| -> Vec<u32> {
         let e = &entries[i];
-        let Some(chunks) = known.get(&(e.path.clone(), e.size, e.mtime)) else { return vec![] };
+        let Some(chunks) = known.get(&(journal_key(e), e.size, e.mtime)) else { return vec![] };
         let Ok(f) = File::open(&paths[i]) else { return vec![] };
         if !f.metadata().is_ok_and(|m| m.is_file() && m.len() == e.size) {
             return vec![];
@@ -927,7 +1223,7 @@ fn missing(t: &Transfer, entries: &[Entry], paths: &[PathBuf], journal: &[u8]) -
                     if i >= entries.len() || t.check_cancel().is_err() {
                         break;
                     }
-                    if entries[i].dir {
+                    if entries[i].dir || entries[i].link.is_some() {
                         continue;
                     }
                     let have: BTreeSet<u32> = have(i, &mut buf).into_iter().collect();
@@ -953,7 +1249,8 @@ impl Sink for Inbox<'_> {
     }
 
     fn open(&self, file: u32) -> io::Result<File> {
-        let partial = self.need.binary_search_by_key(&file, |n| n.file).is_ok_and(|i| self.need[i].chunks.is_some());
+        let partial = self.reused.lock().unwrap().contains(&file)
+            || self.need.binary_search_by_key(&file, |n| n.file).is_ok_and(|i| self.need[i].chunks.is_some());
         let f = OpenOptions::new().write(true).create(true).truncate(!partial).open(&self.paths[file as usize])?;
         // Pesan ruang sekaligus: gagal lebih awal dan file tidak terpecah-pecah.
         f.set_len(self.size(file))?;
@@ -966,37 +1263,114 @@ impl Sink for Inbox<'_> {
             f.sync_data()?;
         }
         let mtime: SystemTime = UNIX_EPOCH + Duration::from_secs(e.mtime.min(1 << 34));
+        if e.exec {
+            os::set_executable(f)?;
+        }
         f.set_modified(mtime)
     }
 
     fn record(&self, file: u32, chunk: u32, hash: &blake3::Hash) -> io::Result<()> {
         let e = &self.entries[file as usize];
         let hash = hash.to_hex().to_string();
-        let mut line = serde_json::to_vec(&Record { path: e.path.clone(), size: e.size, mtime: e.mtime, chunk, hash })?;
+        let mut line = serde_json::to_vec(&Record { path: journal_key(e), size: e.size, mtime: e.mtime, chunk, hash })?;
         line.push(b'\n');
         self.journal.lock().unwrap().write_all(&line)
     }
 }
 
 /// Semua file sudah lengkap: pindahkan dari folder sementara ke library.
-fn finalize(plan: &Plan, paths: &[PathBuf]) -> io::Result<()> {
+fn finalize(plan: &Plan, entries: &[Entry], paths: &[PathBuf]) -> io::Result<()> {
     // Sisa percobaan lama yang tidak ada di daftar sekarang jangan ikut pindah.
     let expected: BTreeSet<&PathBuf> = paths.iter().collect();
     remove_stale(&plan.staging, &expected)?;
-    // Antivirus kadang masih membuka file yang baru ditulis.
+    // Tautan dibuat paling akhir, supaya tidak ada file yang ditulis menembusnya.
+    for (e, path) in entries.iter().zip(paths) {
+        if let Some(target) = &e.link {
+            let _ = fs::remove_file(path);
+            os::make_link(target, path)?;
+        }
+    }
+    if let Some((manifest, text)) = &plan.workshop {
+        let staging = workshop_staging(&plan.staging);
+        fs::create_dir_all(&staging)?;
+        remove_stale(&staging, &expected)?;
+        fs::create_dir_all(plan.workshop_dir.parent().unwrap())?;
+        replace_dir(&staging, &plan.workshop_dir)?;
+        write_whole(manifest, text)?;
+    }
+    replace_dir(&plan.staging, &plan.dir)?;
+    // Ditulis terakhir dan utuh: Steam tidak pernah melihat game setengah jadi.
+    write_whole(&plan.manifest, &plan.manifest_text)?;
+    let _ = fs::remove_file(journal_path(&plan.staging));
+    Ok(())
+}
+
+fn write_whole(path: &Path, text: &str) -> io::Result<()> {
+    let part = path.with_extension("acf.usbc");
+    fs::write(&part, text)?;
+    fs::rename(&part, path)
+}
+
+/// Antivirus kadang masih membuka file yang baru ditulis.
+fn rename_patiently(from: &Path, to: &Path) -> io::Result<()> {
     let mut tries = 0;
-    while let Err(e) = fs::rename(&plan.staging, &plan.dir) {
+    while let Err(e) = fs::rename(from, to) {
         tries += 1;
         if e.kind() != io::ErrorKind::PermissionDenied || tries > 20 {
             return Err(e);
         }
         thread::sleep(Duration::from_millis(500));
     }
-    // Ditulis terakhir dan utuh: Steam tidak pernah melihat game setengah jadi.
-    let part = plan.manifest.with_extension("acf.usbc");
-    fs::write(&part, &plan.manifest_text)?;
-    fs::rename(&part, &plan.manifest)?;
-    let _ = fs::remove_file(journal_path(&plan.staging));
+    Ok(())
+}
+
+/// Ganti `dest` dengan `staging`. File tambahan milik pengguna di versi lama
+/// (mod, pengaturan, save) dipindahkan ke versi baru, tidak dihapus.
+fn replace_dir(staging: &Path, dest: &Path) -> io::Result<()> {
+    if !dest.exists() {
+        return rename_patiently(staging, dest);
+    }
+    let old = aside(dest);
+    rename_patiently(dest, &old)?;
+    if let Err(e) = rename_patiently(staging, dest) {
+        let _ = fs::rename(&old, dest);
+        return Err(e);
+    }
+    recover(dest)
+}
+
+/// Bereskan versi lama yang disisihkan.
+fn recover(dest: &Path) -> io::Result<()> {
+    let old = aside(dest);
+    if !old.exists() {
+        return Ok(());
+    }
+    if !dest.exists() {
+        return rename_patiently(&old, dest);
+    }
+    keep_extras(&old, dest)?;
+    fs::remove_dir_all(&old)
+}
+
+fn keep_extras(old: &Path, new: &Path) -> io::Result<()> {
+    // Game Windows tidak membedakan huruf besar-kecil, juga saat dijalankan di
+    // Linux, jadi `Data.pak` lama tidak boleh hidup di sebelah `data.pak` baru.
+    let mut names = HashMap::new();
+    for child in fs::read_dir(new)? {
+        let name = child?.file_name();
+        names.insert(name.to_string_lossy().to_lowercase(), name);
+    }
+    for child in fs::read_dir(old)? {
+        let child = child?;
+        let from = child.path();
+        match names.get(&child.file_name().to_string_lossy().to_lowercase()) {
+            None => rename_patiently(&from, &new.join(child.file_name()))?,
+            Some(name) if child.file_type()?.is_dir() && new.join(name).is_dir() => {
+                keep_extras(&from, &new.join(name))?;
+            }
+            Some(_) => {}
+        }
+    }
     Ok(())
 }
 
@@ -1020,6 +1394,31 @@ fn remove_stale(dir: &Path, expected: &BTreeSet<&PathBuf>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_cannot_leave_the_game_folder() {
+        for (at, target) in [("a", "b"), ("lib/so", "so.1"), ("bin/x", "../lib/x"), ("a/b/c", "../../d")] {
+            assert!(safe_link(at, target), "{at} -> {target}");
+        }
+        for (at, target) in [("a", "/etc/passwd"), ("a", ".."), ("a", "../x"), ("d/a", "../../x"), ("a", "b/.."), ("a", "")] {
+            assert!(!safe_link(at, target), "{at} -> {target}");
+        }
+    }
+
+    #[test]
+    fn extra_files_are_kept_without_case_duplicates() {
+        let root = std::env::temp_dir().join(format!("steam-usbc-test-{}-huruf", std::process::id()));
+        let (old, new) = (root.join("old"), root.join("new"));
+        for (path, text) in [("old/Data/A.pak", "lama"), ("old/Data/mod.cfg", "mod"), ("new/data/a.pak", "baru")] {
+            fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            fs::write(root.join(path), text).unwrap();
+        }
+        keep_extras(&old, &new).unwrap();
+        let names: Vec<_> = fs::read_dir(new.join("data")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert_eq!(fs::read_to_string(new.join("data/a.pak")).unwrap(), "baru");
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn rejects_unsafe_paths() {
@@ -1048,8 +1447,9 @@ mod tests {
             from: "A".into(),
             account,
             title: "Tes".into(),
-            kind: Kind::Game { appid: 42, install_dir: "Tes".into(), manifest },
+            game: GameInfo { appid: 42, install_dir: "Tes".into(), manifest, workshop: None },
             entries: vec![],
+            batch: None,
         };
         let mine = acf(&format!("\"LastOwner\" \"{ME}\""));
         let verify = || Ok(ME);
@@ -1078,14 +1478,15 @@ mod tests {
                 account: ME + 1,
                 token: "x".into(),
                 need: vec![Need { file: 0, chunks: None }],
+                have: vec![],
             }).unwrap();
             let mut rest = Vec::new();
             let _ = s.read_to_end(&mut rest);
             rest
         });
         let t = Transfer::new("Tes".into(), "B".into(), false);
-        let result = send(&t, &|| Some(addr), "A".into(), &|| Ok(ME), &game);
-        assert!(result.as_ref().is_err_and(|e| e.to_string() == DIFFERENT), "{result:?}");
+        let result = send(&t, &|| Some(addr), "A".into(), &|| Ok(ME), &game, None);
+        assert!(result.as_ref().is_err_and(|e| e.to_string() == different_account()), "{result:?}");
         t.finish(result);
         assert!(fake.join().unwrap().is_empty(), "isi game tidak boleh terkirim");
         fs::remove_dir_all(&root).unwrap();
