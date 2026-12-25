@@ -9,7 +9,7 @@ Aplikasi ini dibuat oleh AI dengan kesadaran penuh penciptanya. AI dipakai sebag
 ## Status pengujian
 
 - **Windows ke Windows:** jalur utama aplikasi. Lulus tes otomatis di satu PC (dua salinan aplikasi). Versi 0.5.0 **belum diuji antar dua PC dengan kabel**.
-- **Linux (Steam Deck) dengan Windows, ke dua arah: masih eksperimental** dan perlu uji coba nyata. Kodenya lolos kompilasi, tetapi belum pernah dijalankan di Linux atau Steam Deck.
+- **Linux (Steam Deck) dengan Windows, ke dua arah: masih eksperimental** dan perlu uji coba nyata. Versi Linux lulus tes otomatis di Ubuntu lewat GitHub Actions (dua salinan aplikasi di satu mesin), tetapi aplikasinya belum pernah dibuka di Linux atau Steam Deck.
 
 ## Unduh
 
