@@ -2,6 +2,10 @@
 
 Aplikasi Windows (Rust) untuk menyalin game Steam dari satu PC ke PC lain lewat kabel USB-C ke USB-C, tanpa mengunduh ulang dari internet.
 
+## Dibuat dengan bantuan AI
+
+Aplikasi ini dibuat oleh AI dengan kesadaran penuh penciptanya. AI dipakai sebagai alat, tidak diberi kekuasaan sepenuhnya: arah dan keputusan tetap di tangan pencipta.
+
 ## Unduh
 
 Unduh [`steam-usbc.exe`](dist/release/steam-usbc.exe) (klik **Download raw file**), lalu salin ke kedua PC. Tidak perlu dipasang.
